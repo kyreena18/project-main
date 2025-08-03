@@ -1,0 +1,1227 @@
+import { useState, useEffect } from 'react';
+import { View, Text, StyleSheet, ScrollView, TouchableOpacity, TextInput, Alert, Modal, Linking } from 'react-native';
+import { LinearGradient } from 'expo-linear-gradient';
+import { Plus, Briefcase, Calendar, Users, Eye, Building, Clock, CircleCheck as CheckCircle, X, Download, FileText, Trash2 } from 'lucide-react-native';
+import { useAuth } from '@/contexts/AuthContext';
+import { supabase } from '@/lib/supabase';
+import * as FileSystem from 'expo-file-system';
+import * as Sharing from 'expo-sharing';
+
+interface PlacementEvent {
+  id: string;
+  title: string;
+  description: string;
+  company_name: string;
+  event_date: string;
+  application_deadline: string;
+  requirements: string;
+  is_active: boolean;
+  created_at: string;
+}
+
+interface PlacementRequirement {
+  id: string;
+  event_id: string;
+  type: string;
+  description: string;
+  is_required: boolean;
+  created_at: string;
+}
+
+interface PlacementApplication {
+  id: string;
+  placement_event_id: string;
+  student_id: string;
+  application_status: 'pending' | 'accepted' | 'rejected';
+  applied_at: string;
+  admin_notes?: string;
+  students: {
+    name: string;
+    email: string;
+    uid: string;
+    roll_no: string;
+  };
+  student_profiles?: {
+    full_name: string;
+    class: string;
+    resume_url?: string;
+  };
+}
+
+interface RequirementSubmission {
+  id: string;
+  placement_application_id: string;
+  requirement_id: string;
+  file_url: string;
+  submission_status: string;
+  submitted_at: string;
+  admin_feedback?: string;
+  placement_requirements: {
+    type: string;
+    description: string;
+    is_required: boolean;
+  };
+}
+
+export default function AdminPlacementsScreen() {
+  const { user } = useAuth();
+  const [events, setEvents] = useState<PlacementEvent[]>([]);
+  const [applications, setApplications] = useState<PlacementApplication[]>([]);
+  const [requirements, setRequirements] = useState<PlacementRequirement[]>([]);
+  const [requirementSubmissions, setRequirementSubmissions] = useState<RequirementSubmission[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [eventRequirementsMap, setEventRequirementsMap] = useState<Record<string, PlacementRequirement[]>>({});
+  const [showCreateModal, setShowCreateModal] = useState(false);
+  const [showApplicationsModal, setShowApplicationsModal] = useState(false);
+  const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [exporting, setExporting] = useState(false);
+
+  const [newEvent, setNewEvent] = useState({
+    title: '',
+    description: '',
+    company_name: '',
+    event_date: '',
+    application_deadline: '',
+    requirements: '',
+  });
+
+  const [newRequirements, setNewRequirements] = useState<Array<{
+    type: string;
+    description: string;
+    is_required: boolean;
+  }>>([]);
+
+  const requirementTypes = [
+    { value: 'marksheet_10th', label: '10th Grade Marksheet' },
+    { value: 'marksheet_12th', label: '12th Grade Marksheet' },
+    { value: 'video', label: 'Video Portfolio' },
+    { value: 'portfolio', label: 'Project Portfolio' },
+    { value: 'resume', label: 'Resume/CV' },
+    { value: 'cover_letter', label: 'Cover Letter' },
+    { value: 'transcript', label: 'Academic Transcript' },
+    { value: 'other', label: 'Other Document' },
+  ];
+
+  useEffect(() => {
+    loadPlacementEvents();
+  }, []);
+
+  const loadPlacementEvents = async () => {
+    try {
+      const { data: eventsData, error: eventsError } = await supabase
+        .from('placement_events')
+        .select('*')
+        .order('created_at', { ascending: false });
+
+      if (eventsError) throw eventsError;
+      setEvents(eventsData || []);
+
+      // Load all requirements
+      const { data: reqData, error: reqError } = await supabase
+        .from('placement_requirements')
+        .select('*');
+
+      if (reqError) throw reqError;
+
+      // Map requirements to event_id
+      const mapped: Record<string, PlacementRequirement[]> = {};
+      (reqData || []).forEach(req => {
+        if (!mapped[req.event_id]) mapped[req.event_id] = [];
+        mapped[req.event_id].push(req);
+      });
+
+      setEventRequirementsMap(mapped);
+    } catch (error) {
+      console.error('Error loading events/requirements:', error);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const loadEventRequirements = async (eventId: string) => {
+    try {
+      const { data, error } = await supabase
+        .from('placement_requirements')
+        .select('*')
+        .eq('event_id', eventId)
+        .order('created_at', { ascending: true });
+
+      if (error) throw error;
+      setRequirements(data || []);
+    } catch (error) {
+      console.error('Error loading requirements:', error);
+    }
+  };
+
+  const loadApplications = async (eventId: string) => {
+    try {
+      const { data, error } = await supabase
+        .from('placement_applications')
+        .select(`
+          *,
+          students (name, email, uid, roll_no),
+          student_profiles (full_name, class, resume_url)
+        `)
+        .eq('placement_event_id', eventId)
+        .order('applied_at', { ascending: false });
+
+      if (error) throw error;
+      setApplications(data || []);
+    } catch (error) {
+      console.error('Error loading applications:', error);
+    }
+  };
+
+  const loadRequirementSubmissions = async (eventId: string) => {
+    try {
+      const { data, error } = await supabase
+        .from('student_requirement_submissions')
+        .select(`
+          *,
+          placement_requirements (type, description, is_required)
+        `)
+        .in('placement_application_id', 
+          applications.map(app => app.id)
+        );
+
+      if (error) throw error;
+      setRequirementSubmissions(data || []);
+    } catch (error) {
+      console.error('Error loading requirement submissions:', error);
+    }
+  };
+
+  const addRequirement = () => {
+    setNewRequirements([...newRequirements, {
+      type: 'resume',
+      description: '',
+      is_required: true,
+    }]);
+  };
+
+  const updateRequirement = (index: number, field: string, value: any) => {
+    const updated = [...newRequirements];
+    updated[index] = { ...updated[index], [field]: value };
+    setNewRequirements(updated);
+  };
+
+  const removeRequirement = (index: number) => {
+    setNewRequirements(newRequirements.filter((_, i) => i !== index));
+  };
+
+  const createPlacementEvent = async () => {
+  if (!user?.id) {
+    Alert.alert('Not Logged In', 'You must be logged in to create an event.');
+    return;
+  }
+
+  const { title, company_name, event_date, application_deadline, description, requirements } = newEvent;
+
+  if (!title || !company_name || !event_date || !application_deadline) {
+    Alert.alert('Missing Fields', 'Please fill all required fields.');
+    return;
+  }
+
+  try {
+    setCreating(true);
+
+    // Insert into placement_events
+    const { data: insertedEvent, error: eventError } = await supabase
+      .from('placement_events')
+      .insert([{
+        title,
+        company_name,
+        description,
+        requirements,
+        event_date: new Date(event_date),
+        application_deadline: new Date(application_deadline),
+        created_by: user.id,
+        is_active: true,
+      }])
+      .select()
+      .single();
+
+    if (eventError) {
+      console.error('Event Insert Error:', eventError.message);
+      Alert.alert('Error', eventError.message);
+      return;
+    }
+
+    // Insert all requirements
+    if (newRequirements.length > 0) {
+      const mappedReqs = newRequirements.map(req => ({
+        event_id: insertedEvent.id,
+        type: req.type,
+        description: req.description,
+        is_required: req.is_required,
+      }));
+
+      const { error: reqError } = await supabase
+        .from('placement_requirements')
+        .insert(mappedReqs);
+
+      if (reqError) {
+        console.error('Requirement Insert Error:', reqError.message);
+        Alert.alert('Error', reqError.message);
+        return;
+      }
+    }
+
+    Alert.alert('Success', 'Placement event created!');
+    setShowCreateModal(false);
+    setNewEvent({
+      title: '',
+      description: '',
+      company_name: '',
+      event_date: '',
+      application_deadline: '',
+      requirements: '',
+    });
+    setNewRequirements([]);
+    loadPlacementEvents();
+    } catch (err) {
+      console.error('Unexpected error:', err);
+      Alert.alert('Error', 'Something went wrong');
+    } finally {
+      setCreating(false);
+    }
+  };
+
+
+  const updateApplicationStatus = async (applicationId: string, status: 'accepted' | 'rejected', notes?: string) => {
+    try {
+      const { error } = await supabase
+        .from('placement_applications')
+        .update({
+          application_status: status,
+          admin_notes: notes,
+        })
+        .eq('id', applicationId);
+
+      if (error) throw error;
+
+      Alert.alert('Success', `Application ${status} successfully!`);
+      if (selectedEventId) {
+        loadApplications(selectedEventId);
+      }
+    } catch (error) {
+      Alert.alert('Error', 'Failed to update application status');
+    }
+  };
+
+  const exportApplicationsToExcel = async () => {
+    if (!selectedEventId || applications.length === 0) {
+      Alert.alert('No Data', 'No applications to export');
+      return;
+    }
+
+    try {
+      setExporting(true);
+
+      // Create CSV content (Excel-compatible)
+      let csvContent = 'Student Name,UID,Roll No,Email,Class,Application Status,Applied Date,Admin Notes';
+      
+      // Add requirement columns
+      requirements.forEach(req => {
+        csvContent += `,${req.description.replace(/,/g, ';')}`;
+      });
+      csvContent += '\n';
+
+      // Add student data
+      for (const app of applications) {
+        const studentName = app.student_profiles?.full_name || app.students.name;
+        const className = app.student_profiles?.class || 'N/A';
+        const appliedDate = new Date(app.applied_at).toLocaleDateString();
+        const adminNotes = (app.admin_notes || '').replace(/,/g, ';');
+
+        let row = `"${studentName}","${app.students.uid}","${app.students.roll_no}","${app.students.email}","${className}","${app.application_status}","${appliedDate}","${adminNotes}"`;
+
+        // Add requirement submission status
+        for (const req of requirements) {
+          const submission = requirementSubmissions.find(
+            sub => sub.placement_application_id === app.id && sub.requirement_id === req.id
+          );
+          const link = submission?.file_url || '';
+          row += `,"${link}"`;
+
+        }
+
+        csvContent += row + '\n';
+      }
+
+      // Save to file
+      const fileName = `placement_applications_${selectedEventId}_${Date.now()}.csv`;
+      const fileUri = FileSystem.documentDirectory + fileName;
+
+      await FileSystem.writeAsStringAsync(fileUri, csvContent, {
+        encoding: FileSystem.EncodingType.UTF8,
+      });
+
+      // Share the file
+      if (await Sharing.isAvailableAsync()) {
+        await Sharing.shareAsync(fileUri, {
+          mimeType: 'text/csv',
+          dialogTitle: 'Export Placement Applications',
+        });
+      } else {
+        Alert.alert('Success', `File saved to: ${fileUri}`);
+      }
+
+    } catch (error) {
+      console.error('Export error:', error);
+      Alert.alert('Error', 'Failed to export applications');
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const viewApplications = async (eventId: string) => {
+    setSelectedEventId(eventId);
+    await loadEventRequirements(eventId);
+    await loadApplications(eventId);
+    setShowApplicationsModal(true);
+    
+    // Load requirement submissions after applications are loaded
+    setTimeout(() => {
+      loadRequirementSubmissions(eventId);
+    }, 500);
+  };
+
+  const formatDate = (dateString: string) => {
+    return new Date(dateString).toLocaleDateString('en-US', {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+    });
+  };
+
+  const getApplicationCount = (eventId: string) => {
+    return applications.filter(app => app.placement_event_id === eventId).length;
+  };
+
+  const getRequirementTypeLabel = (type: string) => {
+    const found = requirementTypes.find(rt => rt.value === type);
+    return found ? found.label : type;
+  };
+
+  return (
+    <LinearGradient
+      colors={['#667eea', '#764ba2']}
+      style={styles.container}
+    >
+      <View style={styles.header}>
+        <Text style={styles.headerTitle}>Placement Management</Text>
+        <TouchableOpacity
+          style={styles.createButton}
+          onPress={() => setShowCreateModal(true)}
+        >
+          <Plus size={20} color="#FFFFFF" />
+        </TouchableOpacity>
+      </View>
+
+      <ScrollView style={styles.content} showsVerticalScrollIndicator={false}>
+        <View style={styles.statsContainer}>
+          <View style={styles.statCard}>
+            <Briefcase size={24} color="#007AFF" />
+            <Text style={styles.statNumber}>{events.length}</Text>
+            <Text style={styles.statLabel}>Total Events</Text>
+          </View>
+          <View style={styles.statCard}>
+            <Users size={24} color="#34C759" />
+            <Text style={styles.statNumber}>{applications.length}</Text>
+            <Text style={styles.statLabel}>Applications</Text>
+          </View>
+        </View>
+
+        <View style={styles.eventsList}>
+          {events.map((event) => (
+            <View key={event.id} style={styles.eventCard}>
+              <View style={styles.eventHeader}>
+                <View style={styles.eventInfo}>
+                  <Text style={styles.eventTitle}>{event.title}</Text>
+                  <Text style={styles.companyName}>{event.company_name}</Text>
+                </View>
+                <View style={styles.eventActions}>
+                  <TouchableOpacity
+                    style={styles.viewButton}
+                    onPress={() => viewApplications(event.id)}
+                  >
+                    <Eye size={16} color="#007AFF" />
+                    <Text style={styles.viewButtonText}>View</Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+
+              <Text style={styles.eventDescription}>{event.description}</Text>
+              {eventRequirementsMap[event.id]?.length > 0 && (
+              <View style={{ marginTop: 6 }}>
+                <Text style={{ fontWeight: '600', color: '#333' }}>Requirements:</Text>
+                {eventRequirementsMap[event.id].map(req => (
+                  <Text key={req.id} style={{ fontSize: 13, color: '#555' }}>
+                    • {req.description} {req.is_required ? '(Required)' : ''}
+                  </Text>
+                ))}
+              </View>
+            )}
+
+              <View style={styles.eventDetails}>
+                <View style={styles.detailItem}>
+                  <Calendar size={16} color="#6B6B6B" />
+                  <Text style={styles.detailText}>
+                    Event: {formatDate(event.event_date)}
+                  </Text>
+                </View>
+                <View style={styles.detailItem}>
+                  <Clock size={16} color="#6B6B6B" />
+                  <Text style={styles.detailText}>
+                    Deadline: {formatDate(event.application_deadline)}
+                  </Text>
+                </View>
+                <View style={styles.detailItem}>
+                  <Users size={16} color="#6B6B6B" />
+                  <Text style={styles.detailText}>
+                    Applications: {getApplicationCount(event.id)}
+                  </Text>
+                </View>
+              </View>
+            </View>
+          ))}
+        </View>
+      </ScrollView>
+
+      {/* Create Event Modal */}
+      <Modal
+        visible={showCreateModal}
+        animationType="slide"
+        presentationStyle="pageSheet"
+      >
+        <View style={styles.modalContainer}>
+          <View style={styles.modalHeader}>
+            <Text style={styles.modalTitle}>Create Placement Event</Text>
+            <TouchableOpacity onPress={() => setShowCreateModal(false)}>
+              <X size={24} color="#1C1C1E" />
+            </TouchableOpacity>
+          </View>
+
+          <ScrollView style={styles.modalContent}>
+            <View style={styles.formGroup}>
+              <Text style={styles.label}>Event Title *</Text>
+              <TextInput
+                style={styles.input}
+                placeholder="e.g., Software Developer Placement Drive"
+                value={newEvent.title}
+                onChangeText={(text) => setNewEvent(prev => ({ ...prev, title: text }))}
+              />
+            </View>
+
+            <View style={styles.formGroup}>
+              <Text style={styles.label}>Company Name *</Text>
+              <TextInput
+                style={styles.input}
+                placeholder="e.g., NIQ (Nielsen IQ)"
+                value={newEvent.company_name}
+                onChangeText={(text) => setNewEvent(prev => ({ ...prev, company_name: text }))}
+              />
+            </View>
+
+            <View style={styles.formGroup}>
+              <Text style={styles.label}>Description</Text>
+              <TextInput
+                style={[styles.input, styles.textArea]}
+                placeholder="Describe the placement opportunity..."
+                value={newEvent.description}
+                onChangeText={(text) => setNewEvent(prev => ({ ...prev, description: text }))}
+                multiline
+                numberOfLines={4}
+              />
+            </View>
+
+            <View style={styles.formGroup}>
+              <Text style={styles.label}>Event Date *</Text>
+              <TextInput
+                style={styles.input}
+                placeholder="YYYY-MM-DD HH:MM"
+                value={newEvent.event_date}
+                onChangeText={(text) => setNewEvent(prev => ({ ...prev, event_date: text }))}
+              />
+            </View>
+
+            <View style={styles.formGroup}>
+              <Text style={styles.label}>Application Deadline *</Text>
+              <TextInput
+                style={styles.input}
+                placeholder="YYYY-MM-DD HH:MM"
+                value={newEvent.application_deadline}
+                onChangeText={(text) => setNewEvent(prev => ({ ...prev, application_deadline: text }))}
+              />
+            </View>
+
+            <View style={styles.formGroup}>
+              <Text style={styles.label}>General Requirements</Text>
+              <TextInput
+                style={[styles.input, styles.textArea]}
+                placeholder="List the general requirements for this placement..."
+                value={newEvent.requirements}
+                onChangeText={(text) => setNewEvent(prev => ({ ...prev, requirements: text }))}
+                multiline
+                numberOfLines={4}
+              />
+            </View>
+
+            {/* Dynamic Requirements Section */}
+            <View style={styles.formGroup}>
+              <View style={styles.requirementsHeader}>
+                <Text style={styles.label}>Additional Document Requirements</Text>
+                <TouchableOpacity style={styles.addRequirementButton} onPress={addRequirement}>
+                  <Plus size={16} color="#007AFF" />
+                  <Text style={styles.addRequirementText}>Add Requirement</Text>
+                </TouchableOpacity>
+              </View>
+
+              {newRequirements.map((req, index) => (
+                <View key={index} style={styles.requirementItem}>
+                  <View style={styles.requirementHeader}>
+                    <Text style={styles.requirementTitle}>Requirement {index + 1}</Text>
+                    <TouchableOpacity onPress={() => removeRequirement(index)}>
+                      <Trash2 size={16} color="#FF3B30" />
+                    </TouchableOpacity>
+                  </View>
+
+                  <View style={styles.requirementTypeContainer}>
+                    <Text style={styles.requirementLabel}>Type:</Text>
+                    <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+                      <View style={styles.typeOptions}>
+                        {requirementTypes.map((type) => (
+                          <TouchableOpacity
+                            key={type.value}
+                            style={[
+                              styles.typeOption,
+                              req.type === type.value && styles.selectedType
+                            ]}
+                            onPress={() => updateRequirement(index, 'type', type.value)}
+                          >
+                            <Text style={[
+                              styles.typeText,
+                              req.type === type.value && styles.selectedTypeText
+                            ]}>
+                              {type.label}
+                            </Text>
+                          </TouchableOpacity>
+                        ))}
+                      </View>
+                    </ScrollView>
+                  </View>
+
+                  <TextInput
+                    style={styles.input}
+                    placeholder="Description (e.g., Upload your 10th grade marksheet)"
+                    value={req.description}
+                    onChangeText={(text) => updateRequirement(index, 'description', text)}
+                  />
+
+                  <TouchableOpacity
+                    style={styles.checkboxContainer}
+                    onPress={() => updateRequirement(index, 'is_required', !req.is_required)}
+                  >
+                    <View style={[styles.checkbox, req.is_required && styles.checkedBox]}>
+                      {req.is_required && <CheckCircle size={16} color="#FFFFFF" />}
+                    </View>
+                    <Text style={styles.checkboxLabel}>Required</Text>
+                  </TouchableOpacity>
+                </View>
+              ))}
+            </View>
+
+            <TouchableOpacity
+              style={[styles.createEventButton, creating && styles.disabledButton]}
+              onPress={createPlacementEvent}
+              disabled={creating}
+            >
+              <Text style={styles.createEventButtonText}>
+                {creating ? 'Creating...' : 'Create Event'}
+              </Text>
+            </TouchableOpacity>
+          </ScrollView>
+        </View>
+      </Modal>
+
+      {/* Applications Modal */}
+      <Modal
+        visible={showApplicationsModal}
+        animationType="slide"
+        presentationStyle="pageSheet"
+      >
+        <View style={styles.modalContainer}>
+          <View style={styles.modalHeader}>
+            <Text style={styles.modalTitle}>Applications</Text>
+            <View style={styles.modalHeaderActions}>
+              <TouchableOpacity
+                style={[styles.exportButton, exporting && styles.disabledButton]}
+                onPress={exportApplicationsToExcel}
+                disabled={exporting || applications.length === 0}
+              >
+                <Download size={16} color="#FFFFFF" />
+                <Text style={styles.exportButtonText}>
+                  {exporting ? 'Exporting...' : 'Export Excel'}
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity onPress={() => setShowApplicationsModal(false)}>
+                <X size={24} color="#1C1C1E" />
+              </TouchableOpacity>
+            </View>
+          </View>
+
+          <ScrollView style={styles.modalContent}>
+            {/* Requirements Summary */}
+            {requirements.length > 0 && (
+              <View style={styles.requirementsSummary}>
+                <Text style={styles.requirementsSummaryTitle}>Document Requirements:</Text>
+                {requirements.map((req) => (
+                  <View key={req.id} style={styles.requirementSummaryItem}>
+                    <Text style={styles.requirementSummaryText}>
+                      • {req.description} {req.is_required && '(Required)'}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+            )}
+
+            {applications.length === 0 ? (
+              <View style={styles.emptyApplications}>
+                <Users size={48} color="#6B6B6B" />
+                <Text style={styles.emptyText}>No applications yet</Text>
+              </View>
+            ) : (
+              <View style={styles.applicationsList}>
+                {applications.map((application) => (
+                  <View key={application.id} style={styles.applicationCard}>
+                    <View style={styles.applicationHeader}>
+                      <View style={styles.studentInfo}>
+                        <Text style={styles.studentName}>
+                          {application.student_profiles?.full_name || application.students.name}
+                        </Text>
+                        <Text style={styles.studentDetails}>
+                          {application.students.uid} • {application.students.roll_no}
+                        </Text>
+                        <Text style={styles.studentEmail}>{application.students.email}</Text>
+                      </View>
+                      <View style={styles.applicationStatus}>
+                        <Text style={[
+                          styles.statusText,
+                          { color: application.application_status === 'accepted' ? '#34C759' : 
+                                   application.application_status === 'rejected' ? '#FF3B30' : '#FF9500' }
+                        ]}>
+                          {application.application_status.toUpperCase()}
+                        </Text>
+                      </View>
+                    </View>
+
+                    {application.student_profiles && (
+                      <View style={styles.profileInfo}>
+                        <Text style={styles.profileText}>
+                          Class: {application.student_profiles.class}
+                        </Text>
+                        {application.student_profiles.resume_url && (
+                          <Text style={styles.resumeText}>✓ Resume uploaded</Text>
+                        )}
+                      </View>
+                    )}
+
+                    <Text style={styles.appliedDate}>
+                      Applied: {formatDate(application.applied_at)}
+                    </Text>
+
+                    {/* Document Submissions */}
+                    {requirements.length > 0 && (
+                      <View style={styles.documentsSection}>
+                        <Text style={styles.documentsSectionTitle}>Document Submissions:</Text>
+                        {requirements.map((req) => {
+                          const submission = requirementSubmissions.find(
+                            sub => sub.placement_application_id === application.id && sub.requirement_id === req.id
+                          );
+                          return (
+                            <View key={req.id} style={styles.documentItem}>
+                              <FileText size={14} color="#6B6B6B" />
+                              <Text style={styles.documentText}>
+                                {getRequirementTypeLabel(req.type)}:{' '}
+                                  {submission ? (
+                                    <Text
+                                      style={{ color: '#007AFF', textDecorationLine: 'underline' }}
+                                      onPress={() => Linking.openURL(submission.file_url)}
+                                    >
+                                      View File
+                                    </Text>
+                                  ) : (
+                                    '✗ Not Submitted'
+                                  )}                              </Text>
+                            </View>
+                          );
+                        })}
+                      </View>
+                    )}
+
+                    {application.application_status === 'pending' && (
+                      <View style={styles.actionButtons}>
+                        <TouchableOpacity
+                          style={[styles.actionButton, styles.acceptButton]}
+                          onPress={() => updateApplicationStatus(application.id, 'accepted')}
+                        >
+                          <CheckCircle size={16} color="#FFFFFF" />
+                          <Text style={styles.actionButtonText}>Accept</Text>
+                        </TouchableOpacity>
+                        <TouchableOpacity
+                          style={[styles.actionButton, styles.rejectButton]}
+                          onPress={() => updateApplicationStatus(application.id, 'rejected')}
+                        >
+                          <X size={16} color="#FFFFFF" />
+                          <Text style={styles.actionButtonText}>Reject</Text>
+                        </TouchableOpacity>
+                      </View>
+                    )}
+                  </View>
+                ))}
+              </View>
+            )}
+          </ScrollView>
+        </View>
+      </Modal>
+    </LinearGradient>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: {
+    flex: 1,
+  },
+  header: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingTop: 60,
+    paddingHorizontal: 20,
+    paddingBottom: 20,
+  },
+  headerTitle: {
+    fontSize: 24,
+    fontWeight: 'bold',
+    color: '#FFFFFF',
+  },
+  createButton: {
+    backgroundColor: 'rgba(255, 255, 255, 0.2)',
+    borderRadius: 8,
+    padding: 12,
+  },
+  content: {
+    flex: 1,
+    paddingHorizontal: 20,
+  },
+  statsContainer: {
+    flexDirection: 'row',
+    gap: 16,
+    marginBottom: 24,
+  },
+  statCard: {
+    flex: 1,
+    backgroundColor: '#FFFFFF',
+    borderRadius: 16,
+    padding: 20,
+    alignItems: 'center',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.1,
+    shadowRadius: 8,
+    elevation: 8,
+  },
+  statNumber: {
+    fontSize: 24,
+    fontWeight: 'bold',
+    color: '#1C1C1E',
+    marginTop: 8,
+    marginBottom: 4,
+  },
+  statLabel: {
+    fontSize: 12,
+    color: '#6B6B6B',
+    textAlign: 'center',
+  },
+  eventsList: {
+    gap: 16,
+    paddingBottom: 40,
+  },
+  eventCard: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 16,
+    padding: 20,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.1,
+    shadowRadius: 8,
+    elevation: 8,
+  },
+  eventHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'flex-start',
+    marginBottom: 12,
+  },
+  eventInfo: {
+    flex: 1,
+  },
+  eventTitle: {
+    fontSize: 18,
+    fontWeight: 'bold',
+    color: '#1C1C1E',
+    marginBottom: 4,
+  },
+  companyName: {
+    fontSize: 16,
+    color: '#007AFF',
+    fontWeight: '600',
+  },
+  eventActions: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  viewButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#F2F2F7',
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    gap: 4,
+  },
+  viewButtonText: {
+    fontSize: 14,
+    color: '#007AFF',
+    fontWeight: '600',
+  },
+  eventDescription: {
+    fontSize: 14,
+    color: '#6B6B6B',
+    lineHeight: 20,
+    marginBottom: 16,
+  },
+  eventDetails: {
+    gap: 8,
+  },
+  detailItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  detailText: {
+    fontSize: 14,
+    color: '#6B6B6B',
+  },
+  modalContainer: {
+    flex: 1,
+    backgroundColor: '#FFFFFF',
+  },
+  modalHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingTop: 60,
+    paddingHorizontal: 20,
+    paddingBottom: 20,
+    borderBottomWidth: 1,
+    borderBottomColor: '#E5E5EA',
+  },
+  modalTitle: {
+    fontSize: 20,
+    fontWeight: 'bold',
+    color: '#1C1C1E',
+  },
+  modalHeaderActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
+  exportButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#34C759',
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    gap: 4,
+  },
+  exportButtonText: {
+    fontSize: 14,
+    color: '#FFFFFF',
+    fontWeight: '600',
+  },
+  modalContent: {
+    flex: 1,
+    paddingHorizontal: 20,
+    paddingTop: 20,
+  },
+  formGroup: {
+    marginBottom: 20,
+  },
+  label: {
+    fontSize: 16,
+    fontWeight: '600',
+    color: '#1C1C1E',
+    marginBottom: 8,
+  },
+  input: {
+    backgroundColor: '#F2F2F7',
+    borderRadius: 12,
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    fontSize: 16,
+    color: '#1C1C1E',
+  },
+  textArea: {
+    height: 100,
+    textAlignVertical: 'top',
+  },
+  requirementsHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 12,
+  },
+  addRequirementButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#F2F2F7',
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    gap: 4,
+  },
+  addRequirementText: {
+    fontSize: 14,
+    color: '#007AFF',
+    fontWeight: '600',
+  },
+  requirementItem: {
+    backgroundColor: '#F8F9FA',
+    borderRadius: 12,
+    padding: 16,
+    marginBottom: 12,
+    borderWidth: 1,
+    borderColor: '#E5E5EA',
+  },
+  requirementHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 12,
+  },
+  requirementTitle: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: '#1C1C1E',
+  },
+  requirementTypeContainer: {
+    marginBottom: 12,
+  },
+  requirementLabel: {
+    fontSize: 14,
+    fontWeight: '500',
+    color: '#6B6B6B',
+    marginBottom: 8,
+  },
+  typeOptions: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  typeOption: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderWidth: 1,
+    borderColor: '#E5E5EA',
+  },
+  selectedType: {
+    backgroundColor: '#007AFF',
+    borderColor: '#007AFF',
+  },
+  typeText: {
+    fontSize: 12,
+    color: '#1C1C1E',
+    fontWeight: '500',
+  },
+  selectedTypeText: {
+    color: '#FFFFFF',
+  },
+  checkboxContainer: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    marginTop: 8,
+  },
+  checkbox: {
+    width: 24,
+    height: 24,
+    borderRadius: 6,
+    borderWidth: 2,
+    borderColor: '#C7C7CC',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  checkedBox: {
+    backgroundColor: '#007AFF',
+    borderColor: '#007AFF',
+  },
+  checkboxLabel: {
+    fontSize: 16,
+    color: '#1C1C1E',
+  },
+  createEventButton: {
+    backgroundColor: '#007AFF',
+    borderRadius: 12,
+    paddingVertical: 16,
+    alignItems: 'center',
+    marginBottom: 40,
+  },
+  disabledButton: {
+    backgroundColor: '#C7C7CC',
+  },
+  createEventButtonText: {
+    fontSize: 16,
+    fontWeight: '600',
+    color: '#FFFFFF',
+  },
+  requirementsSummary: {
+    backgroundColor: '#F8F9FA',
+    borderRadius: 12,
+    padding: 16,
+    marginBottom: 20,
+  },
+  requirementsSummaryTitle: {
+    fontSize: 16,
+    fontWeight: '600',
+    color: '#1C1C1E',
+    marginBottom: 8,
+  },
+  requirementSummaryItem: {
+    marginBottom: 4,
+  },
+  requirementSummaryText: {
+    fontSize: 14,
+    color: '#6B6B6B',
+  },
+  emptyApplications: {
+    alignItems: 'center',
+    paddingVertical: 60,
+  },
+  emptyText: {
+    fontSize: 16,
+    color: '#6B6B6B',
+    marginTop: 16,
+  },
+  applicationsList: {
+    gap: 16,
+    paddingBottom: 40,
+  },
+  applicationCard: {
+    backgroundColor: '#F2F2F7',
+    borderRadius: 12,
+    padding: 16,
+  },
+  applicationHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'flex-start',
+    marginBottom: 12,
+  },
+  studentInfo: {
+    flex: 1,
+  },
+  studentName: {
+    fontSize: 16,
+    fontWeight: 'bold',
+    color: '#1C1C1E',
+    marginBottom: 4,
+  },
+  studentDetails: {
+    fontSize: 14,
+    color: '#6B6B6B',
+    marginBottom: 2,
+  },
+  studentEmail: {
+    fontSize: 14,
+    color: '#007AFF',
+  },
+  applicationStatus: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 8,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+  },
+  statusText: {
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  profileInfo: {
+    marginBottom: 8,
+  },
+  profileText: {
+    fontSize: 14,
+    color: '#6B6B6B',
+    marginBottom: 4,
+  },
+  resumeText: {
+    fontSize: 12,
+    color: '#34C759',
+    fontWeight: '500',
+  },
+  appliedDate: {
+    fontSize: 12,
+    color: '#6B6B6B',
+    marginBottom: 12,
+  },
+  documentsSection: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 8,
+    padding: 12,
+    marginBottom: 12,
+  },
+  documentsSectionTitle: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: '#1C1C1E',
+    marginBottom: 8,
+  },
+  documentItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginBottom: 4,
+  },
+  documentText: {
+    fontSize: 12,
+    color: '#6B6B6B',
+  },
+  actionButtons: {
+    flexDirection: 'row',
+    gap: 12,
+  },
+  actionButton: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: 8,
+    paddingVertical: 12,
+    gap: 4,
+  },
+  acceptButton: {
+    backgroundColor: '#34C759',
+  },
+  rejectButton: {
+    backgroundColor: '#FF3B30',
+  },
+  actionButtonText: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: '#FFFFFF',
+  },
+});
